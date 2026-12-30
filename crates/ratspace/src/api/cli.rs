@@ -24,7 +24,9 @@ use std::{
 /// Your terminals and apps, together in one space 🐀🌌
 #[derive(Parser)]
 #[command(
-    version,
+    // Fork builds stamp the PR number via RATSPACE_BUILD_VERSION (see
+    // docs/rhel8.md); plain builds keep the crate version.
+    version = option_env!("RATSPACE_BUILD_VERSION").unwrap_or(env!("CARGO_PKG_VERSION")),
     styles = help::STYLES,
     defer(help::grouped),
     after_help = "Run 'ratspace help <COMMAND>' for details."

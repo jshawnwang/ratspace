@@ -1,0 +1,163 @@
+name: RHEL 8 binary
+
+# Fork-only workflow: build a plain RHEL 8 (glibc 2.28) x86_64 binary.
+# Slim headless + viewer first: --no-default-features --features p2p drops
+# the tty feature, which is what pulls in libseat/libinput/libudev.
+# Upstream release.yml (ubuntu, TTY) is unchanged.
+
+on:
+  pull_request:
+  workflow_dispatch:
+  push:
+    branches: [main]
+
+permissions:
+  contents: write
+
+concurrency:
+  group: rhel8-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
+
+jobs:
+  build:
+    name: Build on RHEL 8 container
+    runs-on: ubuntu-24.04
+    container:
+      image: rockylinux:8
+    outputs:
+      stamp: ${{ steps.stamp.outputs.stamp }}
+      archive: ${{ steps.stamp.outputs.archive }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Install build dependencies
+        run: |
+          dnf -y install epel-release || true
+          dnf config-manager --set-enabled powertools || true
+          dnf -y install \
+            gcc gcc-c++ make cmake perl pkgconf-pkg-config git curl tar gzip xz \
+            file binutils findutils which diffutils tzdata \
+            libdrm-devel mesa-libgbm-devel mesa-libEGL-devel mesa-libGL-devel \
+            libglvnd-devel pixman-devel wayland-devel libxkbcommon-devel \
+            fontconfig-devel libxcb-devel libX11-devel libXcursor-devel \
+            libXi-devel libXrandr-devel
+          cat /etc/os-release | head -3
+          ldd --version | head -1
+
+      - name: Install Rust (crate requires 1.101+)
+        run: |
+          curl --proto '=https' --tlsv1.2 -sSf https://sh.rustup.rs \
+            | sh -s -- -y --profile minimal --default-toolchain stable
+          echo "$HOME/.cargo/bin" >> "$GITHUB_PATH"
+          export PATH="$HOME/.cargo/bin:$PATH"
+          rustc --version
+          cargo --version
+
+      - name: Compute stamp
+        id: stamp
+        run: |
+          base=$(grep -m1 '^version = ' Cargo.toml | sed 's/.*"\(.*\)".*/\1/')
+          pr=${{ github.event.pull_request.number || 0 }}
+          when=$(TZ=Asia/Taipei date +%m%d%H%M)
+          stamp="${base}-pr${pr}-${when}"
+          archive="ratspace-${stamp}-rhel8-x86_64.tar.gz"
+          echo "stamp=$stamp" >> "$GITHUB_OUTPUT"
+          echo "archive=$archive" >> "$GITHUB_OUTPUT"
+          echo "STAMP=$stamp" >> "$GITHUB_ENV"
+          echo "ARCHIVE=$archive" >> "$GITHUB_ENV"
+          echo "Building $archive"
+
+      - name: Build slim headless + viewer (no tty, with p2p)
+        env:
+          RATSPACE_BUILD_VERSION: ${{ steps.stamp.outputs.stamp }}
+        run: |
+          export PATH="$HOME/.cargo/bin:$PATH"
+          cargo build --locked --release --package ratspace \
+            --no-default-features --features p2p
+
+      - name: Verify version, linkage and glibc ceiling
+        run: |
+          bin=target/release/ratspace
+          "$bin" --version
+          "$bin" --version | grep -F "$STAMP"
+          "$bin" --help | head -20
+          echo "--- DT_NEEDED ---"
+          readelf -d "$bin" | grep NEEDED || true
+          if readelf -d "$bin" | grep -E 'libseat|libinput|libudev'; then
+            echo "FAIL: slim build still links libseat/libinput/libudev"
+            exit 1
+          fi
+          echo "OK: no libseat/libinput/libudev in DT_NEEDED"
+          echo "--- max GLIBC symbol ---"
+          objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -5
+          max=$(objdump -T "$bin" | grep -o 'GLIBC_[0-9.]*' | sort -Vu | tail -1)
+          echo "max=$max"
+          case "$max" in
+            GLIBC_2.2[0-8]|GLIBC_2.[0-9]|GLIBC_2.1[0-9]) echo "OK: glibc ceiling within 2.28" ;;
+            *) echo "FAIL: glibc ceiling $max exceeds RHEL 8 (2.28)"; exit 1 ;;
+          esac
+          echo "--- ldd ---"
+          ldd "$bin" || true
+
+      - name: Headless smoke (create, inspect, stop)
+        run: |
+          bin="$PWD/target/release/ratspace"
+          export HOME="$(mktemp -d)"
+          export XDG_RUNTIME_DIR="$(mktemp -d)"
+          chmod 700 "$XDG_RUNTIME_DIR"
+          export SHELL=/bin/bash
+          "$bin" --json session create smoke
+          "$bin" session inspect smoke
+          "$bin" session list
+          "$bin" session stop smoke
+          echo "OK: headless session create/inspect/stop"
+
+      - name: Package tar.gz + sha256
+        run: |
+          cp docs/rhel8.md README-RHEL8.md
+          tar -czf "$ARCHIVE" LICENSE-APACHE LICENSE-MIT README-RHEL8.md \
+            -C target/release ratspace
+          sha256sum "$ARCHIVE" > "$ARCHIVE.sha256"
+          cat "$ARCHIVE.sha256"
+          ls -lh "$ARCHIVE"
+
+      - name: Upload artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.stamp.outputs.archive }}
+          path: |
+            ${{ steps.stamp.outputs.archive }}
+            ${{ steps.stamp.outputs.archive }}.sha256
+          if-no-files-found: error
+
+  publish-dev:
+    name: Publish dev prerelease
+    needs: build
+    if: github.event_name != 'pull_request'
+    runs-on: ubuntu-24.04
+    steps:
+      - name: Download artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: ${{ needs.build.outputs.archive }}
+
+      - name: Publish to dev-rhel8 prerelease
+        env:
+          GH_TOKEN: ${{ github.token }}
+          STAMP: ${{ needs.build.outputs.stamp }}
+          ARCHIVE: ${{ needs.build.outputs.archive }}
+        run: |
+          ls -lh
+          notes="Plain RHEL 8 x86_64 build (glibc 2.28), slim headless + viewer: no tty feature, so no direct libseat/libinput/libudev link (libudev arrives transitively via mesa/libgbm, provided by systemd-libs). Stamp $STAMP. See README-RHEL8.md inside the tarball for runtime packages and unverified areas."
+          if gh release view dev-rhel8 --repo "$GITHUB_REPOSITORY" > /dev/null 2>&1; then
+            gh release upload dev-rhel8 "$ARCHIVE" "$ARCHIVE.sha256" \
+              --repo "$GITHUB_REPOSITORY" --clobber
+            gh release edit dev-rhel8 --repo "$GITHUB_REPOSITORY" \
+              --title "Ratspace RHEL 8 dev $STAMP" --notes "$notes" --prerelease
+          else
+            gh release create dev-rhel8 "$ARCHIVE" "$ARCHIVE.sha256" \
+              --repo "$GITHUB_REPOSITORY" --prerelease \
+              --title "Ratspace RHEL 8 dev $STAMP" --notes "$notes"
+          fi
