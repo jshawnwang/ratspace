@@ -29,10 +29,13 @@ for your exact build:
 
 ```sh
 sudo dnf install libdrm mesa-libgbm mesa-libEGL mesa-libGL libglvnd \
-  pixman wayland libxkbcommon fontconfig libxcb libX11 libXcursor
+  pixman wayland libxkbcommon fontconfig libxcb libX11 libXcursor \
+  systemd-libs
 ```
 
-No libseat, libinput or libudev is required by this build.
+No direct link to libseat, libinput or libudev (CI checks `DT_NEEDED`).
+`libudev.so.1` still arrives transitively via mesa/libgbm (see CI `ldd`);
+on RHEL 8 it is provided by `systemd-libs`, part of a base install.
 
 ## Run
 
